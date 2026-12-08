@@ -812,7 +812,7 @@ class Fiche:
                 if co_auteur_val and co_auteur_val not in auteurs:
                     auteurs.append(str(co_auteur_val))
                 text += "$f" + ",".join(auteurs)
-                if auteur_secondaires_val:
+                if auteur_secondaire_val:
                     text += "$g" + str(auteur_secondaire_val)
             if numero_volume_val != "":
                 text += ("$h" + str(numero_volume_val))
