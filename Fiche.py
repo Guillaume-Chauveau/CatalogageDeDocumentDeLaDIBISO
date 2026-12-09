@@ -760,7 +760,14 @@ class Fiche:
     def _champs200(self, article, titre, auteur, complementTitre, numeroVolume, coAuteur, auteurSecondaire):
         article_morceaux, titre_morceaux, auteur_morceaux, complement_morceaux, numero_volume_morceaux, co_auteur_morceaux, auteur_secondaire_morceaux = self._decouperMorceaux(article, titre, auteur, complementTitre, numeroVolume, coAuteur, auteurSecondaire)
         resultats = []
-        max_len = max([len(article_morceaux), len(titre_morceaux), len(auteur_morceaux), len(complement_morceaux), len(numero_volume_morceaux), len(co_auteur_morceaux), len(auteur_secondaire_morceaux), 0])
+        # Le nombre de lignes 200 est fixé uniquement par les champs de
+        # l'œuvre (article, titre, complément, volume). Les champs
+        # d'auteurs ne doivent pas créer de lignes supplémentaires :
+        # les morceaux « Auteur » supplémentaires séparés par ";" (rôles
+        # type "Secretario : X") deviennent des $g sur la 1re ligne, et
+        # les morceaux « Auteur Secondaire » alimentent uniquement les 702.
+        max_len = max([len(article_morceaux), len(titre_morceaux), len(complement_morceaux), len(numero_volume_morceaux), 0])
+        mode_oeuvres = max_len > 1
         for i in range(max_len):
             article_val = article_morceaux[i] if i < len(article_morceaux) else ""
             titre_val = titre_morceaux[i] if i < len(titre_morceaux) else ""
@@ -784,15 +791,17 @@ class Fiche:
             co_auteur_val = self._normaliser_casse(co_auteur_val)
             auteur_secondaire_val = self._normaliser_casse(auteur_secondaire_val)
 
-            # Ignore les morceaux entièrement vides.
+            # Ignore les morceaux entièrement vides. Le co-auteur ($f) et
+            # le sous-auteur ($g) seuls ne font pas créer une ligne 200 :
+            # ils sont déjà portés dans la ligne de l'œuvre (séparés par
+            # des virgules), et une ligne où seul l'un d'eux serait non
+            # vide produirait un "200 1#$a@" vide.
             if not any((
             article_val,
             titre_val,
             complement_val,
             auteur_val,
-            numero_volume_val,
-            co_auteur_val,
-            auteur_secondaire_val,)):
+            numero_volume_val,)):
                 continue
         
 
@@ -808,12 +817,42 @@ class Fiche:
                     text += "$e" + complement
 
             if auteur_val != "":
+                # Tous les co-auteurs entrent dans le $f : le morceau
+                # courant en mode œuvres multiples, tous les morceaux du
+                # champ « Co-Auteur » sinon (séparés par ";" ou "," au
+                # formulaire).
+                co_liste = ([co_auteur_val] if mode_oeuvres
+                            else [c for c in co_auteur_morceaux if c])
                 auteurs = [str(auteur_val)]
-                if co_auteur_val and co_auteur_val not in auteurs:
-                    auteurs.append(str(co_auteur_val))
-                text += "$f" + ",".join(auteurs)
-                if auteur_secondaire_val:
-                    text += "$g" + str(auteur_secondaire_val)
+                for c in co_liste:
+                    if c and c not in auteurs:
+                        auteurs.append(str(c))
+                # Dédoublonne les noms du $f (ordre conservé) : la liste des
+                # co-auteurs (extraction LLM) peut répéter le premier
+                # co-auteur à la fin, alors que les 701 ne le portent
+                # qu'une fois.
+                noms = [n.strip() for n in ",".join(auteurs).split(",") if n.strip()]
+                noms_vus = set()
+                noms_uniques = []
+                for nom in noms:
+                    cle = nom.casefold()
+                    if cle not in noms_vus:
+                        noms_vus.add(cle)
+                        noms_uniques.append(nom)
+                text += "$f" + ",".join(noms_uniques)
+                if mode_oeuvres:
+                    # Œuvres multiples : sous-auteur de l'œuvre courante.
+                    if auteur_secondaire_val:
+                        text += "$g" + str(auteur_secondaire_val)
+                else:
+                    # 1 œuvre : les morceaux du champ « Auteur » au-delà du
+                    # 1er (rôles séparés par ";", ex. "Secretario : Ulises
+                    # Isola") ne créent pas de ligne 200 : chacun devient
+                    # un $g ; les personnes séparées par "," au sein d'un
+                    # morceau restent groupées dans le même $g. Le champ
+                    # « Auteur Secondaire » n'alimente que les 702.
+                    for g in auteur_morceaux[1:]:
+                        text += "$g" + self._normaliser_casse(g)
             if numero_volume_val != "":
                 text += ("$h" + str(numero_volume_val))
             resultats.append(text)
@@ -933,12 +972,28 @@ class Fiche:
         else:
             image = QtGui.QImage(os.path.join(get_resource_dir(), "Image", "PasDImage.png"))
         scene = QtWidgets.QGraphicsScene()
-        image = image.scaled((image.size()/4), QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+        # Pleine résolution (pas de réduction 1/4 fixe) : le zoom accède
+        # aux pixels d'origine au lieu d'interpoler un pixmap déjà
+        # sous-échantillonné.
         pixmap = QtGui.QPixmap.fromImage(image)
         item = QtWidgets.QGraphicsPixmapItem(pixmap)
         scene.addItem(item)
         scene.setSceneRect(pixmap.rect())
-        self.window.graphicsView.setScene(scene)
+        view = self.window.graphicsView
+        view.resetTransform()
+        view.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorUnderMouse)
+        view.setScene(scene)
+        if pixmap.isNull():
+            return
+        # setImage() est appelé dans __init__, avant que la fenêtre soit
+        # affichée (showMaximized dans main.py) : le viewport n'a encore
+        # pas de taille. On adapte la vue s'il en a une, puis on réadapte
+        # après le show, au premier passage dans la boucle d'événements.
+        def _adapter_vue():
+            if view.viewport().width() > 0 and view.viewport().height() > 0:
+                view.fitInView(scene.sceneRect(), QtCore.Qt.KeepAspectRatio)
+        _adapter_vue()
+        QtCore.QTimer.singleShot(0, _adapter_vue)
         
     def zoom(self, factor):
         view = self.window.graphicsView
@@ -947,6 +1002,11 @@ class Fiche:
     def resetZoom(self):
         view = self.window.graphicsView
         view.resetTransform()
+        # Revenir à la vue « ajustée » (équivalent de l'ancien affichage
+        # par défaut) plutôt qu'à 1:1 sur la résolution native.
+        scene = view.scene()
+        if scene is not None and scene.items():
+            view.fitInView(scene.sceneRect(), QtCore.Qt.KeepAspectRatio)
 
     def actualiserValeur(self):
         for i in self.listeDesCaracteristiques:
